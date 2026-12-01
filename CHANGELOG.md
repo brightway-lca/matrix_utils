@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+* `ArrayMapper` uses a hash lookup (`pandas.Index.get_indexer`) instead of a sparse matrix indexed by value. On ecoinvent 3.12 indices, building a mapper and mapping once is 2.5–3.5x faster, and repeated `map_array` calls are 4–8x faster. `map_array` now always returns `int64` (before, it returned the input dtype, so -1 wrapped around for unsigned inputs and small dtypes could overflow). Non-integer input arrays now raise `TypeError` in both `ArrayMapper()` and `map_array()`, and big-endian input arrays are supported. The `ArrayMapper.matrix` attribute is removed.
+
 ## [1.0] - 2026-11-20
 
 * Merge [#59](https://github.com/brightway-lca/matrix_utils/pull/59): Support [bw_processing 2.0](https://github.com/brightway-lca/bw_processing) and stats_arrays 5; these are now the minimum versions (`bw_processing>=2.0`, `stats_arrays>=5.0.1`). `bw_processing.UNCERTAINTY_DTYPE` now has float64 fields, and `MappedMatrix.input_uncertainties()` casts distributions arrays with float32 fields or a different field order (e.g. from older datapackages or `stats_arrays.UncertaintyBase.from_dicts`) to `UNCERTAINTY_DTYPE` instead of raising `TypeError`. New helper `matrix_utils.utils.as_uncertainty_array`. stats_arrays 5 uses `numpy.random.default_rng`, so **a given seed produces different Monte Carlo samples than with stats_arrays 4**. Invalid seeds (outside `[0, 2**32)`) are now checked by matrix_utils and raise `ValueError` whether or not `derive_group_seeds` is used.

@@ -1,17 +1,15 @@
 import numpy as np
 import pandas as pd
-from scipy import sparse
 
 from matrix_utils.errors import EmptyArray
 
 
 class ArrayMapper:
-    """Map an array of values to integer indices ascending from 0, and store this mapping for application to other arrays of floats.
+    """Map an array of integer values to integer indices ascending from 0, and store this mapping for application to other arrays of integers.
 
-    This code improves on previous approaches (see e.g. https://github.com/brightway-lca/brightway2-calc/blob/114c272a0fde9301ff5e250e2773c01c28d7fd99/bw2calc/indexing.py) by:
+    The mapping follows the sorted order of the unique input values, so the smallest value maps to 0, the next smallest to 1, and so on. Values which are not in the mapping are mapped to -1.
 
-    * Not using ``np.searchsorted``, which appears to be always slower than ``index_with_arrays`` (see ``dev`` folder).
-    * Keeping the indexing arrays in memory, avoiding their creation each time they are applied to a new matrix.
+    Lookups use a hash table (``pandas.Index.get_indexer``). Brightway IDs are 64-bit snowflake integers (around 4e17), so lookup methods whose cost depends on the size of the values, such as a dense array or a sparse matrix indexed by value, are slower. On ecoinvent-sized indices a hash lookup is also about 5x faster than ``np.searchsorted``.
 
     .. code-block:: python
 
@@ -26,12 +24,14 @@ class ArrayMapper:
     """  # NOQA: E501
 
     def __init__(self, *, array: np.ndarray, sparse_cutoff: int = 50000, empty_ok: bool = False):
+        # ``sparse_cutoff`` is unused and kept only for backwards compatibility.
         self._check_input_array(array)
+        array = self._native_byte_order(array)
 
         # `np.unique` can be very slow on large, unsorted integer arrays.
         # Use hash-based `pandas.unique` first, then sort only the unique values.
         # Fall back to NumPy if anything unexpected occurs.
-        if array.dtype.kind in {"i", "u"} and array.shape[0] > 100_000:
+        if array.shape[0] > 100_000:
             try:
                 self.array = np.sort(pd.unique(array))
             except (TypeError, ValueError):
@@ -46,6 +46,7 @@ class ArrayMapper:
                 self.empty_input = True
                 self.max_value = 0
                 self.max_index = 0
+                self.index = None
                 return
             else:
                 raise EmptyArray("Empty array can't be used to map values")
@@ -54,11 +55,9 @@ class ArrayMapper:
             self.max_value = self.array[-1]
             self.max_index = len(self.array) - 1
 
-        # Zero serves as a missing value, so start at one
-        self.matrix = sparse.coo_matrix(
-            (np.arange(1, len(self.array) + 1), (self.array, np.zeros_like(self.array))),
-            (self.max_value + 1, 1),
-        ).tocsc()
+        # ``self.array`` is unique, which ``get_indexer`` requires. The hash table
+        # is built lazily by pandas on the first lookup and then cached.
+        self.index = pd.Index(self.array)
 
     def __len__(self):
         return self.array.shape[0]
@@ -66,29 +65,34 @@ class ArrayMapper:
     def _check_input_array(self, array: np.ndarray) -> None:
         if len(array.shape) != 1:
             raise ValueError("array must be 1-d")
+        if array.dtype.kind not in {"i", "u"}:
+            raise TypeError(f"array must have an integer dtype, got {array.dtype}")
         if array.shape[0] and array.min() < 0:
             raise ValueError("Array index values must be positive")
 
+    @staticmethod
+    def _native_byte_order(array: np.ndarray) -> np.ndarray:
+        # pandas hash tables don't accept non-native byte order (e.g. ``>i8``)
+        if array.dtype.isnative:
+            return array
+        return array.astype(array.dtype.newbyteorder("="))
+
     def map_array(self, array: np.ndarray) -> np.ndarray:
+        """Map ``array`` to indices. Returns a new ``int64`` array of the same
+        length, with -1 for values not in the mapping."""
         self._check_input_array(array)
+        array = self._native_byte_order(array)
 
         if array.shape == (0,):
-            # Empty array
-            return array.copy()
+            return np.zeros(0, dtype=np.int64)
         elif self.empty_input:
             if self.empty_ok:
                 # Return all with missing flag
-                return np.zeros_like(array) - 1
+                return np.full(array.shape, -1, dtype=np.int64)
             else:
                 raise EmptyArray("Can't map with empty input array")
 
-        result = np.zeros_like(array) - 1
-        mask = array <= self.max_value
-        if not mask.any():
-            return result
-        # https://numpy.org/doc/stable/reference/generated/numpy.matrix.A1.html
-        result[mask] = np.asarray(self.matrix[array[mask], np.zeros_like(array[mask])]).ravel() - 1
-        return result
+        return self.index.get_indexer(array).astype(np.int64, copy=False)
 
     def to_dict(self) -> dict:
         """Turn the mapping arrays into a Python dict. This is only useful for
